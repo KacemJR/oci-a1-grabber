@@ -1,0 +1,110 @@
+name: grab-a1
+
+# Chasse une instance Oracle Always Free Ampere A1 malgré "Out of host capacity".
+# Tourne sur GitHub (pas sur le Mac). Cadence ~10 min (GitHub peut retarder les crons).
+# S'arrête de créer dès qu'une instance "jobagentic" existe (garde anti-doublon).
+# Au succès : ouvre une issue avec l'IP publique.
+
+on:
+  schedule:
+    - cron: '*/10 * * * *'
+  workflow_dispatch: {}
+
+permissions:
+  issues: write
+  contents: read
+
+concurrency:
+  group: grab-a1
+  cancel-in-progress: false
+
+jobs:
+  grab:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    env:
+      OCI_CLI_SUPPRESS_FILE_PERMISSIONS_WARNING: "True"
+      SUPPRESS_LABEL_WARNING: "True"
+    steps:
+      - name: Install OCI CLI
+        run: pip install --quiet oci-cli
+
+      - name: Configure OCI auth
+        run: |
+          mkdir -p ~/.oci
+          cat > ~/.oci/key.pem <<'KEYEOF'
+          ${{ secrets.OCI_KEY }}
+          KEYEOF
+          chmod 600 ~/.oci/key.pem
+          cat > ~/.oci/config <<EOF
+          [DEFAULT]
+          user=${{ secrets.OCI_USER }}
+          fingerprint=${{ secrets.OCI_FINGERPRINT }}
+          tenancy=${{ secrets.OCI_TENANCY }}
+          region=${{ secrets.OCI_REGION }}
+          key_file=$HOME/.oci/key.pem
+          EOF
+          chmod 600 ~/.oci/config
+
+      - name: Attempt A1 launch
+        env:
+          COMPARTMENT: ${{ secrets.OCI_COMPARTMENT }}
+          SUBNET: ${{ secrets.OCI_SUBNET }}
+          SSH_PUBKEY: ${{ secrets.OCI_SSH_PUBKEY }}
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -uo pipefail
+
+          # Garde anti-doublon : une instance jobagentic existe déjà ?
+          CNT=$(oci compute instance list -c "$COMPARTMENT" \
+            --query "length(data[?\"display-name\"=='jobagentic' && \"lifecycle-state\"!='TERMINATED'])" \
+            --raw-output 2>/dev/null || echo 0)
+          if [ "${CNT:-0}" != "0" ]; then
+            echo "Instance jobagentic déjà présente (état non-terminé) — rien à faire."
+            exit 0
+          fi
+
+          # Lookups dynamiques (évite tout OCID d'image périmé)
+          IMAGE=$(oci compute image list -c "$COMPARTMENT" \
+            --operating-system "Canonical Ubuntu" --operating-system-version "24.04" \
+            --shape "VM.Standard.A1.Flex" --sort-by TIMECREATED --sort-order DESC \
+            --query 'data[0].id' --raw-output 2>/dev/null)
+          ADS=$(oci iam availability-domain list --query 'data[].name' 2>/dev/null | jq -r '.[]')
+          echo "Image=$IMAGE"
+          echo "ADs=$(echo "$ADS" | tr '\n' ' ')"
+          printf '%s\n' "$SSH_PUBKEY" > /tmp/ssh.pub
+
+          # 1 OCPU/6 Go d'abord (sûr sous le plafond gratuit), puis 2/12
+          for OM in "1 6" "2 12"; do
+            set -- $OM; OCPU=$1; MEM=$2
+            for AD in $ADS; do
+              echo "-> ${OCPU}OCPU/${MEM}GB @ ${AD##*:}"
+              if IID=$(oci compute instance launch \
+                  --compartment-id "$COMPARTMENT" \
+                  --availability-domain "$AD" \
+                  --shape "VM.Standard.A1.Flex" \
+                  --shape-config "{\"ocpus\":$OCPU,\"memoryInGBs\":$MEM}" \
+                  --image-id "$IMAGE" \
+                  --subnet-id "$SUBNET" \
+                  --assign-public-ip true \
+                  --display-name "jobagentic" \
+                  --ssh-authorized-keys-file /tmp/ssh.pub \
+                  --no-retry --connection-timeout 10 --read-timeout 30 \
+                  --query 'data.id' --raw-output 2>/tmp/err); then
+                echo "SUCCES instance=$IID"
+                oci compute instance get --instance-id "$IID" \
+                  --wait-for-state RUNNING --wait-interval-seconds 15 >/dev/null 2>&1 || true
+                IP=$(oci compute instance list-vnics --instance-id "$IID" \
+                  --query 'data[0]."public-ip"' --raw-output 2>/dev/null || echo "inconnue")
+                gh issue create -R "$REPO" \
+                  --title "A1 instance attrapee -- IP $IP" \
+                  --body "Instance \`jobagentic\` creee. OCID: \`$IID\`. IP publique: \`$IP\`. Shape: ${OCPU} OCPU / ${MEM} GB, ${AD##*:}. Prochaine etape: deploiement via cloud-bootstrap.sh + ssh ubuntu@$IP" || true
+                exit 0
+              fi
+              MSG=$(grep -o '"message": "[^"]*"' /tmp/err | head -1)
+              echo "   ${MSG:-echec}"
+            done
+          done
+          echo "Aucune capacite ce cycle."
+          exit 0
